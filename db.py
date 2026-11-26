@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -129,13 +129,26 @@ class DB:
         threecx_email: Optional[str] = None,
         extension: Optional[str] = None,
         threecx_seen_at: Optional[str] = None,
+        connection: Optional[sqlite3.Connection] = None,
+        move_absence: bool = False,
     ) -> int:
         """
         Upsert user by canonical email.
         Returns users.id.
         """
         now = utc_now_iso()
-        with self.connect() as con:
+        with (self.connect() if connection is None else nullcontext(connection)) as con:
+            if move_absence and absence_user_id:
+                con.execute(
+                    """
+                    UPDATE users
+                    SET absence_user_id=NULL, absence_email=NULL, absence_seen_at=NULL, updated_at=?
+                    WHERE absence_user_id=? AND email!=? AND threecx_user_id IS NULL
+                      AND (extension IS NULL OR extension='')
+                    """,
+                    (now, absence_user_id, email),
+                )
+
             con.execute(
                 """
                 INSERT INTO users(
@@ -182,6 +195,9 @@ class DB:
             ).fetchone()
 
             return int(row["id"])
+
+    def list_mapping_users(self, con: sqlite3.Connection) -> List[sqlite3.Row]:
+        return list(con.execute("SELECT email, absence_user_id, threecx_user_id, extension FROM users"))
 
     def get_user_by_email(self, email: str) -> Optional[sqlite3.Row]:
         with self.connect() as con:

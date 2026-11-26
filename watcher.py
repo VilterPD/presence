@@ -5,7 +5,9 @@ import os
 import time
 import socket
 import subprocess
+from datetime import datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "10"))
 FAILOVER_AFTER = int(os.getenv("FAILOVER_AFTER", "60"))
@@ -16,6 +18,8 @@ PRIMARY_HOST = os.getenv("PRIMARY_HOST", "").strip()
 HEALTH_PORT = int(os.getenv("HEALTH_PORT", "49317"))
 
 ACTIVE_FILE = "/tmp/presence_active"
+MAPPING_TIME_ZONE = ZoneInfo("Europe/Berlin")
+MAPPING_COMMAND = ["python", "presence_sync.py"]
 
 
 def log(msg: str) -> None:
@@ -45,10 +49,23 @@ def mark_active(active: bool) -> None:
             pass
 
 
+def next_mapping_refresh(now: float) -> float:
+    local_now = datetime.fromtimestamp(now, MAPPING_TIME_ZONE)
+    midnight_slot = local_now.replace(hour=0, minute=45, second=0, microsecond=0)
+    noon_slot = midnight_slot.replace(hour=12)
+    if local_now < midnight_slot:
+        return midnight_slot.timestamp()
+    if local_now < noon_slot:
+        return noon_slot.timestamp()
+    return (midnight_slot + timedelta(days=1)).timestamp()
+
+
 class ManagedProcs:
     def __init__(self) -> None:
         self.health: Optional[subprocess.Popen] = None
         self.presence: Optional[subprocess.Popen] = None
+        self.mapping: Optional[subprocess.Popen] = None
+        self.next_mapping_at: Optional[float] = None
 
     def start_health(self, env: dict) -> None:
         if self.health and self.health.poll() is None:
@@ -59,15 +76,35 @@ class ManagedProcs:
     def start_presence(self, env: dict) -> None:
         # refresh mappings once before starting the sync loop
         log("running presence_sync.py")
-        subprocess.run(["python", "presence_sync.py"], check=False, env=env)
+        subprocess.run(MAPPING_COMMAND, check=False, env=env)
+        self.next_mapping_at = next_mapping_refresh(time.time())
 
         if self.presence and self.presence.poll() is None:
             return
         log("starting presence.py")
         self.presence = subprocess.Popen(["python", "presence.py"], env=env)
 
+    def refresh_mapping_if_due(self, env: dict) -> None:
+        if self.mapping is not None and self.mapping.poll() is not None:
+            self.mapping = None
+
+        now = time.time()
+        if self.mapping is not None or self.next_mapping_at is None or now < self.next_mapping_at:
+            return
+
+        self.next_mapping_at = next_mapping_refresh(now)
+        log("running scheduled presence_sync.py")
+        try:
+            self.mapping = subprocess.Popen(MAPPING_COMMAND, env=env)
+        except OSError as error:
+            log(f"failed to start scheduled presence_sync.py: {error}")
+
     def stop_all(self) -> None:
-        for name, p in [("presence.py", self.presence), ("health.py", self.health)]:
+        for name, p in [
+            ("presence_sync.py", self.mapping),
+            ("presence.py", self.presence),
+            ("health.py", self.health),
+        ]:
             if not p or p.poll() is not None:
                 continue
             log(f"stopping {name}")
@@ -81,6 +118,8 @@ class ManagedProcs:
                     pass
         self.presence = None
         self.health = None
+        self.mapping = None
+        self.next_mapping_at = None
 
 
 def active_env() -> dict:
@@ -101,7 +140,8 @@ def main() -> None:
         procs.start_health(env)
         procs.start_presence(env)
         while True:
-            time.sleep(3600)
+            procs.refresh_mapping_if_due(env)
+            time.sleep(CHECK_INTERVAL)
 
     # Backup: needs a primary to check
     if not PRIMARY_HOST:
@@ -111,6 +151,7 @@ def main() -> None:
 
     down_since: Optional[float] = None
     up_since: Optional[float] = None
+    env = active_env()
 
     while True:
         alive = tcp_check(PRIMARY_HOST, HEALTH_PORT)
@@ -131,10 +172,12 @@ def main() -> None:
 
             if (not is_active()) and (now - down_since) >= FAILOVER_AFTER:
                 log("primary down → taking over")
-                env = active_env()
                 procs.start_health(env)
                 procs.start_presence(env)
                 mark_active(True)
+
+        if is_active():
+            procs.refresh_mapping_if_due(env)
 
         time.sleep(CHECK_INTERVAL)
 

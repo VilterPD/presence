@@ -4,11 +4,11 @@ presence_sync.py  (Mapping Refresh)
 
 Purpose
 -------
-Run this 1–2 times per day to refresh the *mapping table* (Absence <-> 3CX) in SQLite.
+Refresh the *mapping table* (Absence <-> 3CX) in SQLite.
 
 What it does:
 - Fetches user lists from Absence (Hawk auth) and 3CX (XAPI OAuth client credentials).
-- Matches users by canonical email (lowercased).
+- Keeps valid account links and matches new links by email or by an unambiguous double surname.
 - Upserts a unified "users" record into SQLite, including:
     - absence_user_id / absence_email / absence_seen_at
     - threecx_user_id / threecx_email / extension / threecx_seen_at
@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sqlite3
 import sys
+from collections import Counter
 from typing import Dict, List, Optional
 
 import httpx
@@ -204,22 +207,103 @@ class ThreeCXClient:
 # -----------------------------
 # Mapping helpers
 # -----------------------------
-def build_absence_index(users: List[dict]) -> Dict[str, dict]:
-    out: Dict[str, dict] = {}
-    for u in users:
-        email = norm_email(u.get("email"))
-        if email:
-            out[email] = u
-    return out
+def absence_account_id(user: dict) -> str:
+    return str(user.get("_id") or user.get("id") or "").strip()
 
 
-def build_threecx_index(users: List[dict]) -> Dict[str, dict]:
-    out: Dict[str, dict] = {}
-    for u in users:
-        email = norm_email(u.get("EmailAddress"))
-        if email:
-            out[email] = u
-    return out
+def threecx_account_id(user: dict) -> Optional[int]:
+    try:
+        return int(user.get("Id"))
+    except (TypeError, ValueError):
+        return None
+
+
+def index_by_email(users: List[dict], field: str) -> Dict[str, dict]:
+    emails = [norm_email(user.get(field)) for user in users]
+    counts = Counter(emails)
+    return {email: user for email, user in zip(emails, users) if email and counts[email] == 1}
+
+
+PERSONAL_EMAIL = re.compile(r"([^\W\d_]+)\.([^\W\d_]+)(?:-([^\W\d_]+))?@([^@\s]+)")
+
+
+def double_surname_match(first: str, second: str) -> bool:
+    left = PERSONAL_EMAIL.fullmatch(first)
+    right = PERSONAL_EMAIL.fullmatch(second)
+    if not left or not right:
+        return False
+    first_name, last_name, second_surname, domain = left.groups()
+    other_first, other_last, other_second, other_domain = right.groups()
+    if (first_name, domain) != (other_first, other_domain):
+        return False
+    if second_surname and not other_second:
+        return other_last in (last_name, second_surname)
+    return bool(other_second and not second_surname and last_name in (other_last, other_second))
+
+
+def mapping_rows(
+    absence_users: List[dict], threecx_idx: Dict[str, dict], stored_users: List[sqlite3.Row]
+) -> Dict[str, tuple[Optional[dict], Optional[dict]]]:
+    absence_by_id = {uid: user for user in absence_users if (uid := absence_account_id(user))}
+    absence_emails = {norm_email(user.get("email")) for user in absence_users}
+    absence_idx = index_by_email(absence_users, "email")
+    stored_by_email = {row["email"]: row for row in stored_users}
+    stored_by_absence = {row["absence_user_id"]: row for row in stored_users if row["absence_user_id"]}
+    stored_by_threecx = {
+        row["threecx_user_id"]: row for row in stored_users if row["threecx_user_id"] is not None
+    }
+    linked_ids = {
+        row["absence_user_id"] for row in stored_users
+        if row["absence_user_id"] and (row["threecx_user_id"] is not None or row["extension"])
+    }
+    available = {
+        email: user for email, user in absence_idx.items()
+        if absence_account_id(user) and absence_account_id(user) not in linked_ids
+    }
+    matches = {}
+    targets = {}
+    for email, user in threecx_idx.items():
+        uid = threecx_account_id(user)
+        if uid is None:
+            continue
+        stored = stored_by_threecx.get(uid)
+        canonical = stored["email"] if stored else email
+        owner = stored_by_email.get(canonical)
+        if owner and owner["threecx_user_id"] not in (None, uid):
+            print(f"[WARN] Email {email} belongs to another stored 3CX account")
+            continue
+        targets[email] = canonical
+        existing_id = stored["absence_user_id"] if stored else None
+        if existing_id in absence_by_id:
+            matches[email] = absence_by_id[existing_id]
+            available.pop(norm_email(matches[email].get("email")), None)
+        elif email in available:
+            matches[email] = available.pop(email)
+
+    candidates = {
+        email: [other for other in available if double_surname_match(email, other)]
+        for email in targets.keys() - matches.keys() - absence_emails
+    }
+    candidate_counts = Counter(other for options in candidates.values() for other in options)
+    for email, options in sorted(candidates.items()):
+        if len(options) == 1 and candidate_counts[options[0]] == 1:
+            matches[email] = available.pop(options[0])
+            print(f"[INFO] Matched {email} to {options[0]} by double surname")
+        elif options:
+            print(f"[WARN] Ambiguous double-surname match for {email}")
+
+    rows = {canonical: (matches.get(email), threecx_idx[email]) for email, canonical in targets.items()}
+    matched_ids = linked_ids | {absence_account_id(user) for user in matches.values()}
+    for email, user in absence_idx.items():
+        uid = absence_account_id(user)
+        owner = stored_by_absence.get(uid)
+        canonical = owner["email"] if owner else email
+        existing = stored_by_email.get(canonical)
+        if uid not in matched_ids and canonical not in rows and not (
+            existing and (existing["threecx_user_id"] is not None or existing["extension"])
+        ):
+            rows[canonical] = (user, None)
+    return rows
 
 
 def display_name_from_parts(first: str, last: str, fallback: str = "") -> str:
@@ -266,88 +350,54 @@ def main() -> int:
         # 1) Absence users
         a = AbsenceClient(absence_base, absence_id, absence_key, timeout_s=timeout_s)
         absence_users = a.list_users(limit=100)
-        absence_idx = build_absence_index(absence_users)
-        print(f"[OK] Absence users fetched: total={len(absence_users)} with_email={len(absence_idx)}")
+        print(f"[OK] Absence users fetched: total={len(absence_users)}")
 
         # 2) 3CX users
         t = ThreeCXClient(pbx, threecx_id, threecx_secret, timeout_s=timeout_s)
         token = t.token()
         threecx_users = t.list_users(token)
-        threecx_idx = build_threecx_index(threecx_users)
+        threecx_idx = index_by_email(threecx_users, "EmailAddress")
         print(f"[OK] 3CX users fetched: total={len(threecx_users)} with_email={len(threecx_idx)}")
-
-        # 3) Merge by email (union)
-        all_emails = sorted(set(absence_idx.keys()) | set(threecx_idx.keys()))
-        print(f"[INFO] union emails: {len(all_emails)}")
 
         now = utc_now_iso()
         upserted = 0
         linked_absence = 0
         linked_threecx = 0
 
-        for email in all_emails:
-            au = absence_idx.get(email)
-            tu = threecx_idx.get(email)
-
-            # Display name preference:
-            #  - 3CX First/Last (or DisplayName)
-            #  - Absence firstName/lastName (or name)
-            #  - email
-            disp = ""
-            if tu:
-                disp = display_name_from_parts(
-                    tu.get("FirstName") or "",
-                    tu.get("LastName") or "",
-                    fallback=tu.get("DisplayName") or "",
+        with db.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            rows = mapping_rows(absence_users, threecx_idx, db.list_mapping_users(con))
+            for email, (au, tu) in sorted(rows.items()):
+                absence_user = au or {}
+                threecx_user = tu or {}
+                threecx_name = display_name_from_parts(
+                    threecx_user.get("FirstName") or "",
+                    threecx_user.get("LastName") or "",
+                    fallback=threecx_user.get("DisplayName") or "",
                 )
-            if not disp and au:
-                disp = display_name_from_parts(
-                    au.get("firstName") or "",
-                    au.get("lastName") or "",
-                    fallback=au.get("name") or "",
+                absence_name = display_name_from_parts(
+                    absence_user.get("firstName") or "",
+                    absence_user.get("lastName") or "",
+                    fallback=absence_user.get("name") or "",
                 )
-            if not disp:
-                disp = email
 
-            # Absence fields
-            absence_user_id = None
-            absence_email = None
-            absence_seen_at = None
-            if au:
-                linked_absence += 1
-                absence_user_id = str(au.get("_id") or au.get("id") or "") or None
-                absence_email = au.get("email") or email
-                absence_seen_at = now
-
-            # 3CX fields
-            threecx_user_id = None
-            threecx_email = None
-            extension = None
-            threecx_seen_at = None
-            if tu:
-                linked_threecx += 1
-                try:
-                    threecx_user_id = int(tu.get("Id")) if tu.get("Id") is not None else None
-                except Exception:
-                    threecx_user_id = None
-
-                threecx_email = tu.get("EmailAddress") or email
-                extension = str(tu.get("Number") or "").strip() or None
-                threecx_seen_at = now
-
-            db.upsert_user(
-                email=email,
-                display_name=disp,
-                is_active=1,
-                absence_user_id=absence_user_id,
-                absence_email=absence_email,
-                absence_seen_at=absence_seen_at,
-                threecx_user_id=threecx_user_id,
-                threecx_email=threecx_email,
-                extension=extension,
-                threecx_seen_at=threecx_seen_at,
-            )
-            upserted += 1
+                db.upsert_user(
+                    email=email,
+                    display_name=threecx_name or absence_name or email,
+                    is_active=1,
+                    absence_user_id=absence_account_id(absence_user) or None,
+                    absence_email=(absence_user.get("email") or email) if au else None,
+                    absence_seen_at=now if au else None,
+                    threecx_user_id=threecx_account_id(threecx_user),
+                    threecx_email=threecx_user.get("EmailAddress"),
+                    extension=str(threecx_user.get("Number") or "").strip() or None,
+                    threecx_seen_at=now if tu else None,
+                    connection=con,
+                    move_absence=tu is not None,
+                )
+                upserted += 1
+                linked_absence += int(au is not None)
+                linked_threecx += int(tu is not None)
 
         db.run_ok(run_name, when=utc_now_iso())
         db.log_event(

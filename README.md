@@ -14,9 +14,9 @@ The project is in active use but still evolving. Interfaces, configuration and b
 The application consists of three logical parts:
 
 ### 1. Mapping refresh (presence_sync.py)
-- Runs once on startup and can be executed manually.
+- Runs on startup, on backup takeover, and at 00:45 and 12:45 Europe/Berlin on the active instance. It can also be run manually.
 - Fetches users from absence.io and 3CX.
-- Matches users by canonical email address.
+- Keeps valid account links by ID. For new or stale links, it tries the exact email address first, then an unambiguous single-versus-double surname match within the same email domain.
 - Stores a unified mapping in a local SQLite database.
 
 ### 2. Presence loop (presence.py)
