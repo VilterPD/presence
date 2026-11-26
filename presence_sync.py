@@ -120,17 +120,17 @@ class AbsenceClient:
             payload = {"skip": skip, "limit": limit, "filter": {}}
             data = self.post_json("/api/v2/users", payload)
 
-            rows = data.get("data") or []
+            rows = data.get("data")
+            if not isinstance(rows, list):
+                raise ValueError("Absence user response has no data list")
             all_rows.extend(rows)
 
-            # Some implementations provide "count" for the page; fall back to page size.
-            page_count = int(data.get("count") or len(rows))
-            if page_count < limit:
+            if len(rows) < limit:
                 break
 
             skip += limit
             if skip > 10000:  # safety valve
-                break
+                raise ValueError("Absence user pagination exceeded its limit")
 
         return all_rows
 
@@ -191,7 +191,9 @@ class ThreeCXClient:
                 f"&$top={top}&$skip={skip}"
             )
             j = self.xapi_get(token, q)
-            rows = j.get("value") or []
+            rows = j.get("value")
+            if not isinstance(rows, list):
+                raise ValueError("3CX user response has no value list")
             all_rows.extend(rows)
 
             if len(rows) < top:
@@ -199,7 +201,7 @@ class ThreeCXClient:
 
             skip += top
             if skip > 10000:
-                break
+                raise ValueError("3CX user pagination exceeded its limit")
 
         return all_rows
 
@@ -221,6 +223,9 @@ def threecx_account_id(user: dict) -> Optional[int]:
 def index_by_email(users: List[dict], field: str) -> Dict[str, dict]:
     emails = [norm_email(user.get(field)) for user in users]
     counts = Counter(emails)
+    duplicates = sorted(email for email, count in counts.items() if email and count > 1)
+    if duplicates:
+        raise ValueError(f"Duplicate {field} addresses: {', '.join(duplicates)}")
     return {email: user for email, user in zip(emails, users) if email and counts[email] == 1}
 
 
@@ -244,6 +249,12 @@ def double_surname_match(first: str, second: str) -> bool:
 def mapping_rows(
     absence_users: List[dict], threecx_idx: Dict[str, dict], stored_users: List[sqlite3.Row]
 ) -> Dict[str, tuple[Optional[dict], Optional[dict]]]:
+    ids = [absence_account_id(user) for user in absence_users]
+    if not ids or any(not uid for uid in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Absence user list is empty or contains missing or duplicate IDs")
+    threecx_ids = [threecx_account_id(user) for user in threecx_idx.values()]
+    if not threecx_ids or None in threecx_ids or len(set(threecx_ids)) != len(threecx_ids):
+        raise ValueError("3CX user list is empty or contains missing or duplicate IDs")
     absence_by_id = {uid: user for user in absence_users if (uid := absence_account_id(user))}
     absence_emails = {norm_email(user.get("email")) for user in absence_users}
     absence_idx = index_by_email(absence_users, "email")

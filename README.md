@@ -15,9 +15,11 @@ The application consists of three logical parts:
 
 ### 1. Mapping refresh (presence_sync.py)
 - Runs on startup, on backup takeover, and at 00:45 and 12:45 Europe/Berlin on the active instance. It can also be run manually.
+- Scheduled runs start on the next watcher check (normally within 10 seconds). Failed runs are logged and retried at the next scheduled time. Scheduling follows German daylight saving time.
 - Fetches users from absence.io and 3CX.
 - Keeps valid account links by ID. For new or stale links, it tries the exact email address first, then an unambiguous single-versus-double surname match within the same email domain.
 - Stores a unified mapping in a local SQLite database.
+- Invalid user lists and duplicate email addresses abort the refresh with an error. Existing mappings remain available.
 
 ### 2. Presence loop (presence.py)
 - Runs continuously.

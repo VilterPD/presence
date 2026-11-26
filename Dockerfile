@@ -32,6 +32,6 @@ VOLUME ["/data"]
 USER presence
 
 # fail the build if the application user cannot import its dependencies
-RUN python -c "import httpx, mohawk"
+RUN python -c "import httpx, mohawk; from zoneinfo import ZoneInfo; ZoneInfo('Europe/Berlin')"
 
 ENTRYPOINT ["./entrypoint.sh"]

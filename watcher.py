@@ -85,8 +85,11 @@ class ManagedProcs:
         self.presence = subprocess.Popen(["python", "presence.py"], env=env)
 
     def refresh_mapping_if_due(self, env: dict) -> None:
-        if self.mapping is not None and self.mapping.poll() is not None:
-            self.mapping = None
+        if self.mapping is not None:
+            exit_code = self.mapping.poll()
+            if exit_code is not None:
+                log(f"scheduled presence_sync.py finished with exit code {exit_code}")
+                self.mapping = None
 
         now = time.time()
         if self.mapping is not None or self.next_mapping_at is None or now < self.next_mapping_at:
