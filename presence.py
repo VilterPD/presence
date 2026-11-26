@@ -247,6 +247,7 @@ class ThreeCXClient:
         self.timeout = httpx.Timeout(timeout_s)
         self._token: Optional[str] = None
         self._token_expiry_ts: float = 0.0
+        self._consecutive_unauthorized = 0
 
     def _get_token(self) -> str:
         now = time.time()
@@ -277,6 +278,7 @@ class ThreeCXClient:
         expires_in = int(j.get("expires_in", 60))
         self._token = token
         self._token_expiry_ts = now + expires_in
+        self._consecutive_unauthorized = 0
         return token
 
     def _headers(self) -> Dict[str, str]:
@@ -290,8 +292,20 @@ class ThreeCXClient:
         payload = {"CurrentProfileName": profile_name}
 
         with httpx.Client(timeout=self.timeout) as client:
-            r = client.patch(url, headers={**self._headers(), "Content-Type": "application/json"}, json=payload)
-            r.raise_for_status()
+            for attempt in range(2):
+                headers = {**self._headers(), "Content-Type": "application/json"}
+                r = client.patch(url, headers=headers, json=payload)
+                if r.status_code == 401:
+                    self._consecutive_unauthorized += 1
+                    if attempt == 0 and self._consecutive_unauthorized >= 3:
+                        print("[WARN] 3CX returned three consecutive HTTP 401 responses; renewing access token")
+                        self._token = None
+                        continue
+                else:
+                    self._consecutive_unauthorized = 0
+
+                r.raise_for_status()
+                return
 
 
 # ----------------------------
